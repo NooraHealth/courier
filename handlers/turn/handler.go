@@ -401,15 +401,9 @@ type mtInteractivePayload struct {
 	recipient
 	Type        string `json:"type" validate:"required"`
 	Interactive struct {
-		Type   string `json:"type" validate:"required"` //"text" | "image" | "video" | "document"
-		Header *struct {
-			Type     string `json:"type"`
-			Text     string `json:"text,omitempty"`
-			Video    string `json:"video,omitempty"`
-			Image    string `json:"image,omitempty"`
-			Document string `json:"document,omitempty"`
-		} `json:"header,omitempty"`
-		Body struct {
+		Type   string               `json:"type" validate:"required"` //"text" | "image" | "video" | "document"
+		Header *mtInteractiveHeader `json:"header,omitempty"`
+		Body   struct {
 			Text string `json:"text"`
 		} `json:"body" validate:"required"`
 		Footer *struct {
@@ -423,6 +417,14 @@ type mtInteractivePayload struct {
 			Parameters *whatsapp.ActionParameters `json:"parameters,omitempty"`
 		} `json:"action" validate:"required"`
 	} `json:"interactive"`
+}
+
+type mtInteractiveHeader struct {
+	Type     string       `json:"type"`
+	Text     string       `json:"text,omitempty"`
+	Video    *mediaObject `json:"video,omitempty"`
+	Image    *mediaObject `json:"image,omitempty"`
+	Document *mediaObject `json:"document,omitempty"`
 }
 
 type mtSection struct {
@@ -486,6 +488,20 @@ type mtVideoPayload struct {
 	Video *mediaObject `json:"video"`
 }
 
+// interactiveHeaderType returns the interactive message header type for the given attachment mime type, or empty
+// string if that media can't be used as a header.
+func interactiveHeaderType(mimeType string) string {
+	switch {
+	case strings.HasPrefix(mimeType, "image"):
+		return "image"
+	case strings.HasPrefix(mimeType, "video"):
+		return "video"
+	case strings.HasPrefix(mimeType, "application"), strings.HasPrefix(mimeType, "document"):
+		return "document"
+	}
+	return ""
+}
+
 func buildPayloads(ctx context.Context, msg courier.MsgOut, h *handler, clog *courier.ChannelLog) ([]any, error) {
 	var payloads []any
 	var err error
@@ -538,6 +554,14 @@ func buildPayloads(ctx context.Context, msg courier.MsgOut, h *handler, clog *co
 
 	textAsCaption := false
 
+	// a button message can carry media in its header, so the first attachment goes there rather than as its own message
+	headerType := ""
+	if len(msg.Attachments()) > 0 && msg.Text() != "" && len(qrs) > 0 && len(qrs) <= 3 && !qrsAsList && len(locationQRs) == 0 && len(formQRs) == 0 && len(urlQRs) == 0 {
+		mimeType, _ := handlers.SplitAttachment(msg.Attachments()[0])
+		headerType = interactiveHeaderType(mimeType)
+	}
+	var header *mtInteractiveHeader
+
 	if len(msg.Attachments()) > 0 {
 		for attachmentCount, attachment := range msg.Attachments() {
 
@@ -551,6 +575,24 @@ func buildPayloads(ctx context.Context, msg courier.MsgOut, h *handler, clog *co
 				mediaURL = ""
 			}
 			mediaPayload := &mediaObject{ID: mediaID, Link: mediaURL}
+
+			if headerType != "" && attachmentCount == 0 {
+				header = &mtInteractiveHeader{Type: headerType}
+				switch headerType {
+				case "image":
+					header.Image = mediaPayload
+				case "video":
+					header.Video = mediaPayload
+				case "document":
+					mediaPayload.Filename, err = utils.BasePathForURL(fileURL)
+					if err != nil {
+						slog.Error("Error while parsing the media URL", "error", err, "channel_uuid", msg.Channel().UUID())
+					}
+					header.Document = mediaPayload
+				}
+				continue
+			}
+
 			if strings.HasPrefix(mimeType, "audio") {
 				payload := mtAudioPayload{
 					recipient: rcpt,
@@ -672,6 +714,7 @@ func buildPayloads(ctx context.Context, msg courier.MsgOut, h *handler, clog *co
 
 					} else if !qrsAsList { // we show buttons
 						payload.Interactive.Type = "button"
+						payload.Interactive.Header = header
 						payload.Interactive.Body.Text = part
 						btns := make([]mtButton, len(qrs))
 						for btnIdx, qr := range qrs {
